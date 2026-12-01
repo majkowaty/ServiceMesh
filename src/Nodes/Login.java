@@ -84,7 +84,10 @@ public class Login extends BaseNode {
         }
     }
 
-    private static String response(int id, int status, String message, long retryAfterSeconds) {
+    private String response(int id, int status, String message, long retryAfterSeconds) {
+        if (Status.isRejection(status)) {
+            recordInvalid();
+        }
         if (retryAfterSeconds > 0) {
             return Json.object("type", "Login_response", "id", id, "status", status,
                     "message", message, "retryAfter", retryAfterSeconds);

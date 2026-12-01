@@ -45,6 +45,9 @@ public class Channel implements AutoCloseable {
         String wire = encode(message);
         synchronized (writeLock) {
             out.println(wire);
+            if (out.checkError()) {
+                throw new IOException("Błąd zapisu do połączenia");
+            }
         }
         if (log) {
             System.out.println(Logger.colorMessage("[" + self + "] -> [" + peerLabel + "]: " + message, color));

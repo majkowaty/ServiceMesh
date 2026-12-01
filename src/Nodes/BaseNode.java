@@ -21,6 +21,19 @@ public abstract class BaseNode {
     private static final long SUPERVISOR_RECONNECT_TIMEOUT_MS = 60_000;
     private static final long SUPERVISOR_RECONNECT_DELAY_MS = 1_000;
     private final AtomicInteger requestsInInterval = new AtomicInteger(0);
+    private final AtomicInteger invalidInInterval = new AtomicInteger(0);
+
+    protected boolean countsConnectionsAsRequests() {
+        return true;
+    }
+
+    protected void recordRequest() {
+        requestsInInterval.incrementAndGet();
+    }
+
+    protected void recordInvalid() {
+        invalidInInterval.incrementAndGet();
+    }
 
     public String getMsName() {
         return msName;
@@ -56,7 +69,9 @@ public abstract class BaseNode {
         while (working) {
             try {
                 Socket clientSocket = serverSocket.accept();
-                requestsInInterval.incrementAndGet();
+                if (countsConnectionsAsRequests()) {
+                    recordRequest();
+                }
                 new Thread(() -> handleTask(clientSocket)).start();
             } catch (IOException e) {
                 if (working) {
@@ -118,8 +133,9 @@ public abstract class BaseNode {
         while (working) {
             try {
                 int requests = requestsInInterval.getAndSet(0);
+                int invalid = invalidInInterval.getAndSet(0);
                 supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort,
-                        "requests", requests, "load", loadFor(requests)), false);
+                        "requests", requests, "invalid", invalid, "load", loadFor(requests)), false);
             } catch (IOException e) {
                 System.out.println("Nie można wysłać heartbeatu: " + e.getMessage());
             }

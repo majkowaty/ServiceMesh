@@ -5,7 +5,8 @@ public enum Peer {
     AGENT("Agent", 208),
     MANAGER("Manager", 201),
     MICROSERVICE("MS", 228),
-    CLIENT("Client", 230);
+    CLIENT("Client", 230),
+    FORECASTER("Forecaster", 118);
 
     final String label;
     final int color;

@@ -15,6 +15,10 @@ public final class Status {
     public static final int SERVICE_UNAVAILABLE = 503;
     public static final int GATEWAY_TIMEOUT = 504;
 
+    public static boolean isRejection(int status) {
+        return status == BAD_REQUEST || status == UNAUTHORIZED || status == TOO_MANY_REQUESTS;
+    }
+
     public static String error(int status, String message) {
         return Json.object("type", "Error", "status", status, "message", message);
     }

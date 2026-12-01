@@ -38,7 +38,10 @@ public class Register extends BaseNode {
         }
     }
 
-    private static String response(int id, int status, String message) {
+    private String response(int id, int status, String message) {
+        if (Status.isRejection(status)) {
+            recordInvalid();
+        }
         return Json.object("type", "Register_response", "id", id, "status", status, "message", message);
     }
 

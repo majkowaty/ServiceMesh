@@ -49,6 +49,11 @@ public final class Json {
         return v instanceof String ? (String) v : null;
     }
 
+    public static boolean getBoolean(Map<String, Object> m, String key, boolean def) {
+        Object v = m.get(key);
+        return v instanceof Boolean ? (Boolean) v : def;
+    }
+
     public static int getInt(Map<String, Object> m, String key, int def) {
         Object v = m.get(key);
         return v instanceof Number ? ((Number) v).intValue() : def;

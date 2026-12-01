@@ -61,16 +61,24 @@ public class API extends BaseNode {
         }
     }
 
+    @Override
+    protected boolean countsConnectionsAsRequests() {
+        return false;
+    }
+
     private void chooseMs(String task, Channel client) throws IOException {
+        recordRequest();
         String requestType;
         try {
             requestType = Json.getString(Json.parse(task), "type");
         } catch (IOException e) {
             System.out.println("Error: nieprawidłowy JSON od klienta: " + e.getMessage());
+            recordInvalid();
             client.send(ERROR_INVALID_JSON);
             return;
         }
         if (requestType == null) {
+            recordInvalid();
             client.send(ERROR_INVALID_JSON);
             return;
         }
@@ -83,6 +91,7 @@ public class API extends BaseNode {
                 break;
             default:
                 System.out.println("Error: nieznany typ żądania: " + requestType);
+                recordInvalid();
                 client.send(ERROR_UNKNOWN_REQUEST);
                 break;
         }
@@ -112,7 +121,18 @@ public class API extends BaseNode {
             client.send(ERROR_BAD_GATEWAY);
             return;
         }
+        if (response != null && isRejection(response)) {
+            recordInvalid();
+        }
         client.send(response != null ? response : ERROR_BAD_GATEWAY);
+    }
+
+    private static boolean isRejection(String response) {
+        try {
+            return Status.isRejection(Json.getInt(Json.parse(response), "status", 0));
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private MsInfo requestMs(String msName) throws IOException {

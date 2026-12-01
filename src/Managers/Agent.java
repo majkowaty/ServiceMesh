@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 public class Agent extends BaseNode {
     private static final Map<String, Integer> PORT_BASES = new LinkedHashMap<>();
 
@@ -41,6 +42,9 @@ public class Agent extends BaseNode {
     private final HeartbeatMonitor monitor;
     private final Object spawnLock = new Object();
     private long lastScaleUp = 0;
+    private final AtomicLong rawRequests = new AtomicLong();
+    private final AtomicLong invalidRequests = new AtomicLong();
+    private long lastTrafficReport = System.currentTimeMillis();
 
     public Agent(String[] initArgs) throws IOException {
         super(initArgs);
@@ -89,6 +93,7 @@ public class Agent extends BaseNode {
                 String type = Json.getString(msg, "type");
                 if ("Heartbeat".equals(type)) {
                     adoptIfUnknown(msg);
+                    accumulateTraffic(msg);
                     monitor.onHeartbeat(message);
                 } else if ("Microservice_request".equals(type)) {
                     peer.logIncoming(message);
@@ -179,6 +184,26 @@ public class Agent extends BaseNode {
         }
     }
 
+    private void accumulateTraffic(Map<String, Object> heartbeat) {
+        String name = Json.getString(heartbeat, "name");
+        if (name == null || monitor.get(name) == null) {
+            return;
+        }
+        rawRequests.addAndGet(Json.getInt(heartbeat, "requests", 0));
+        invalidRequests.addAndGet(Json.getInt(heartbeat, "invalid", 0));
+    }
+
+    private void reportTraffic() throws IOException {
+        long now = System.currentTimeMillis();
+        long windowMs = now - lastTrafficReport;
+        lastTrafficReport = now;
+        long raw = rawRequests.getAndSet(0);
+        long invalid = invalidRequests.getAndSet(0);
+        long valid = Math.max(0, raw - invalid);
+        supervisor.send(Json.object("type", "Traffic_report", "service", serviceType,
+                "requests", valid, "invalid", invalid, "windowMs", windowMs), false);
+    }
+
     private void reportLoop() {
         while (working) {
             try {
@@ -200,6 +225,11 @@ public class Agent extends BaseNode {
                     System.out.println("[Agent]: nie udało się wysłać raportu do Managera: " + e.getMessage());
                     break;
                 }
+            }
+            try {
+                reportTraffic();
+            } catch (IOException e) {
+                System.out.println("[Agent]: nie udało się wysłać raportu ruchu do Managera: " + e.getMessage());
             }
         }
     }
