@@ -9,28 +9,41 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Bazowa klasa każdego węzła systemu (API, Login, Register, a także Agent).
+ * Zapewnia: serwer TCP przyjmujący połączenia, kanał do "nadzorcy" (Agent lub Manager),
+ * okresowe wysyłanie heartbeatów z obciążeniem, liczniki żądań oraz ponowne łączenie
+ * z nadzorcą po utracie połączenia. Podklasy implementują {@link #handleTask(Socket)}.
+ */
 public abstract class BaseNode {
     protected final int myPort;
+    // Flaga pracy; false = węzeł się zamyka i pętle mają się zakończyć
     protected volatile boolean working = true;
     protected final ServerSocket serverSocket;
     protected final String msName;
     public int clientNumber = 0;
+    // Kanał do nadzorcy; volatile, bo może zostać podmieniony po ponownym połączeniu
     protected volatile Channel supervisor;
     private final String supervisorHost;
     private final int supervisorPort;
+    // Jak długo i jak często próbować odnowić połączenie z nadzorcą
     private static final long SUPERVISOR_RECONNECT_TIMEOUT_MS = 60_000;
     private static final long SUPERVISOR_RECONNECT_DELAY_MS = 1_000;
+    // Liczniki zerowane po każdym heartbeacie (czyli liczone "na interwał")
     private final AtomicInteger requestsInInterval = new AtomicInteger(0);
     private final AtomicInteger invalidInInterval = new AtomicInteger(0);
 
+    /** Czy każde przyjęte połączenie ma być liczone jako żądanie (API liczy żądania samodzielnie, więc wyłącza to). */
     protected boolean countsConnectionsAsRequests() {
         return true;
     }
 
+    /** Rejestruje jedno obsłużone żądanie (wchodzi do obliczenia obciążenia). */
     protected void recordRequest() {
         requestsInInterval.incrementAndGet();
     }
 
+    /** Rejestruje żądanie odrzucone jako nieprawidłowe (raportowane osobno, by odfiltrować je z ruchu "ważnego"). */
     protected void recordInvalid() {
         invalidInInterval.incrementAndGet();
     }
@@ -39,6 +52,10 @@ public abstract class BaseNode {
         return msName;
     }
 
+    /**
+     * Argumenty: [0] nazwa, [1] port własny, [2] host nadzorcy, [3] port nadzorcy.
+     * Otwiera port nasłuchu i łączy się z nadzorcą.
+     */
     public BaseNode(String[] initArgs) throws IOException {
         this.msName = initArgs[0];
         this.myPort = Integer.parseInt(initArgs[1]);
@@ -49,22 +66,27 @@ public abstract class BaseNode {
         supervisor = new Channel(new Socket(supervisorHost, supervisorPort), msName, supervisorPeer());
     }
 
+    /** Kim jest nadzorca (do logów); domyślnie Agent, Agent nadpisuje na Managera. */
     protected Peer supervisorPeer() {
         return Peer.AGENT;
     }
 
+    /** Uruchamia trzy wątki: nasłuch nadzorcy, wysyłanie heartbeatów i przyjmowanie połączeń. */
     protected void start() {
         new Thread(this::supervisorLoop, msName + "-supervisor").start();
         new Thread(this::heartbeatLoop, msName + "-heartbeat").start();
         new Thread(this::handleClientLoop, msName + "-accept").start();
     }
 
+    /** Obciążenie 0.0-1.0: przyjmujemy, że 10 żądań na interwał heartbeatu to 100% obciążenia. */
     private static double loadFor(int requests) {
         return Math.min(requests / 10.0, 1.0);
     }
 
+    /** Obsługa pojedynczego połączenia; wywoływana w osobnym wątku dla każdego klienta. */
     protected abstract void handleTask(Socket socket);
 
+    /** Pętla akceptująca połączenia; każde trafia do własnego wątku. */
     private void handleClientLoop() {
         while (working) {
             try {
@@ -81,6 +103,10 @@ public abstract class BaseNode {
         }
     }
 
+    /**
+     * Słucha poleceń nadzorcy ("StopWorking" kończy proces). Po zerwaniu połączenia próbuje je odnowić;
+     * jeśli się nie uda w wyznaczonym czasie, węzeł kończy działanie.
+     */
     private void supervisorLoop() {
         while (working) {
             try {
@@ -107,6 +133,7 @@ public abstract class BaseNode {
         }
     }
 
+    /** Ponawia łączenie z nadzorcą co sekundę do upływu limitu; po sukcesie od razu wysyła heartbeat. */
     private boolean reconnectSupervisor() {
         try {
             supervisor.close();
@@ -118,7 +145,7 @@ public abstract class BaseNode {
                 Thread.sleep(SUPERVISOR_RECONNECT_DELAY_MS);
                 supervisor = new Channel(new Socket(supervisorHost, supervisorPort), msName, supervisorPeer());
                 System.out.println("[" + msName + "] połączenie z nadzorcą odnowione");
-                supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort, "load", 0.0), false);
+                supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort, "load", 0.0));
                 return true;
             } catch (IOException e) {
             } catch (InterruptedException e) {
@@ -129,13 +156,14 @@ public abstract class BaseNode {
         return false;
     }
 
+    /** Co interwał wysyła nadzorcy heartbeat: liczbę żądań, odrzuconych oraz wyliczone obciążenie. */
     private void heartbeatLoop() {
         while (working) {
             try {
                 int requests = requestsInInterval.getAndSet(0);
                 int invalid = invalidInInterval.getAndSet(0);
                 supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort,
-                        "requests", requests, "invalid", invalid, "load", loadFor(requests)), false);
+                        "requests", requests, "invalid", invalid, "load", loadFor(requests)));
             } catch (IOException e) {
                 System.out.println("Nie można wysłać heartbeatu: " + e.getMessage());
             }

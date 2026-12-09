@@ -16,13 +16,21 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Mikroserwis logowania. Sprawdza dane użytkownika w bazie i chroni przed zgadywaniem haseł:
+ * po {@value #FREE_ATTEMPTS} nieudanych próbach login jest blokowany na {@code RETRY_INTERVAL_MS}.
+ */
 public class Login extends BaseNode {
+    // Liczba nieudanych prób, po której następuje blokada
     private static final int FREE_ATTEMPTS = 3;
     private static final long RETRY_INTERVAL_MS = 60_000;
 
+    // Numeracja odpowiedzi
     private final AtomicInteger mId = new AtomicInteger(0);
+    // Stan prób logowania per login
     private final Map<String, AttemptState> attempts = new ConcurrentHashMap<>();
 
+    /** Licznik nieudanych prób i czas ostatniej z nich; dostęp synchronizowany na obiekcie. */
     private static final class AttemptState {
         int failures;
         long lastFailure;
@@ -37,6 +45,7 @@ public class Login extends BaseNode {
         new Login(args);
     }
 
+    /** Odbiera jedno żądanie od API, odsyła odpowiedź i zamyka połączenie. */
     @Override
     protected void handleTask(Socket socket) {
         try (Channel api = new Channel(socket, getMsName(), Peer.API)) {
@@ -49,6 +58,7 @@ public class Login extends BaseNode {
         }
     }
 
+    /** Główna logika: walidacja żądania -> sprawdzenie blokady -> weryfikacja w bazie -> aktualizacja licznika prób. */
     private String buildResponse(String request) {
         int id = mId.getAndIncrement();
         String login;
@@ -84,6 +94,7 @@ public class Login extends BaseNode {
         }
     }
 
+    /** Buduje odpowiedź JSON; pole "retryAfter" dodawane tylko przy blokadzie. Odrzucenia są liczone jako nieprawidłowe żądania. */
     private String response(int id, int status, String message, long retryAfterSeconds) {
         if (Status.isRejection(status)) {
             recordInvalid();
@@ -95,6 +106,7 @@ public class Login extends BaseNode {
         return Json.object("type", "Login_response", "id", id, "status", status, "message", message);
     }
 
+    /** Ile milisekund jeszcze trwa blokada loginu (0 = brak blokady). */
     private long remainingLockMs(String login) {
         AttemptState state = attempts.get(login);
         if (state == null) {
@@ -109,6 +121,7 @@ public class Login extends BaseNode {
         }
     }
 
+    /** Zwiększa licznik nieudanych prób i zapamiętuje moment ostatniej porażki. */
     private void recordFailure(String login) {
         AttemptState state = attempts.computeIfAbsent(login, k -> new AttemptState());
         synchronized (state) {
@@ -117,6 +130,7 @@ public class Login extends BaseNode {
         }
     }
 
+    /** Sprawdza w bazie parę login/hasło (zapytanie parametryzowane - zabezpieczenie przed SQL injection). */
     private static boolean tryLogin(String login, String password) throws SQLException {
         String query = "SELECT * FROM users WHERE user_name = ? AND user_password = ?";
         try (Connection db = Db.dbConnect();

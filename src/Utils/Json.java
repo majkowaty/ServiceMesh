@@ -4,10 +4,25 @@ import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+/**
+ * Minimalistyczna, własna obsługa JSON-a (bez zewnętrznych bibliotek).
+ * Pozwala budować płaskie obiekty ({@link #object}) oraz parsować obiekty JSON do mapy
+ * ({@link #parse}). Liczby są zawsze parsowane jako {@code Double}, dlatego do odczytu
+ * służą pomocnicze metody getInt/getDouble/getString/getBoolean.
+ */
 public final class Json {
+    // Klasa narzędziowa - nie ma sensu tworzyć jej instancji
     private Json() {
     }
 
+    /**
+     * Buduje płaski obiekt JSON z przekazanych par klucz/wartość,
+     * np. {@code object("type", "Login", "id", 1)}.
+     * Liczby i booleany są wstawiane bez cudzysłowów, null jako {@code null},
+     * a pozostałe wartości jako napisy (z escapowaniem).
+     *
+     * @throws IllegalArgumentException gdy liczba argumentów jest nieparzysta
+     */
     public static String object(Object... keyValues) {
         if (keyValues.length % 2 != 0) {
             throw new IllegalArgumentException("Oczekiwano par klucz/wartość");
@@ -31,6 +46,11 @@ public final class Json {
         return sb.append('}').toString();
     }
 
+    /**
+     * Parsuje tekst JSON (musi być obiektem na najwyższym poziomie) do mapy zachowującej kolejność kluczy.
+     *
+     * @throws IOException gdy JSON jest pusty, niepoprawny lub zawiera nadmiarowe dane po obiekcie
+     */
     public static Map<String, Object> parse(String json) throws IOException {
         if (json == null) {
             throw new IOException("Pusta wiadomość JSON");
@@ -44,6 +64,7 @@ public final class Json {
         return result;
     }
 
+    // Poniższe gettery są "bezpieczne": gdy klucza brakuje lub ma inny typ, zwracają null / wartość domyślną.
     public static String getString(Map<String, Object> m, String key) {
         Object v = m.get(key);
         return v instanceof String ? (String) v : null;
@@ -64,6 +85,7 @@ public final class Json {
         return v instanceof Number ? ((Number) v).doubleValue() : def;
     }
 
+    /** Dopisuje do bufora napis w cudzysłowach, escapując znaki specjalne i sterujące. */
     private static void quote(StringBuilder sb, String s) {
         sb.append('"');
         for (int i = 0; i < s.length(); i++) {
@@ -85,6 +107,7 @@ public final class Json {
         sb.append('"');
     }
 
+    /** Prosty parser rekurencyjny; {@code pos} wskazuje aktualną pozycję w tekście wejściowym. */
     private static final class Parser {
         private final String s;
         private int pos = 0;
@@ -97,12 +120,14 @@ public final class Json {
             return pos >= s.length();
         }
 
+        /** Pomija białe znaki. */
         void skipWs() {
             while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) {
                 pos++;
             }
         }
 
+        /** Wymusza, aby następnym znakiem (po białych znakach) był {@code c}; w przeciwnym razie rzuca wyjątek. */
         private void expect(char c) throws IOException {
             skipWs();
             if (atEnd() || s.charAt(pos) != c) {
@@ -111,6 +136,7 @@ public final class Json {
             pos++;
         }
 
+        /** Parsuje obiekt {@code { "klucz": wartość, ... }}; pusty obiekt zwraca od razu. */
         Map<String, Object> parseObject() throws IOException {
             Map<String, Object> map = new LinkedHashMap<>();
             expect('{');
@@ -138,6 +164,7 @@ public final class Json {
             }
         }
 
+        /** Parsuje wartość: napis, true/false/null albo liczbę (zawsze jako Double). Brak obsługi zagnieżdżonych obiektów i tablic. */
         private Object parseValue() throws IOException {
             skipWs();
             if (atEnd()) {
@@ -173,6 +200,7 @@ public final class Json {
             }
         }
 
+        /** Parsuje napis w cudzysłowach, obsługując sekwencje escape (np. nowa linia, tabulator, kody unicode). */
         private String parseString() throws IOException {
             if (atEnd() || s.charAt(pos) != '"') {
                 throw new IOException("Nieprawidłowy JSON: oczekiwano '\"' na pozycji " + pos);

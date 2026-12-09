@@ -16,9 +16,16 @@ import java.security.KeyPair;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Brama (gateway) systemu - jedyny punkt, z którym łączą się klienci.
+ * Nawiązuje z klientem szyfrowaną sesję (RSA + AES), odbiera żądania, pyta Agenta o adres
+ * odpowiedniego mikroserwisu (Login/Register), przekazuje mu żądanie i odsyła odpowiedź klientowi.
+ */
 public class API extends BaseNode {
+    // Limity czasu oczekiwania na mikroserwis i na Agenta (Agent może uruchamiać nową instancję, stąd dłużej)
     private static final int MS_RESPONSE_TIMEOUT_MS = 10_000;
     private static final int AGENT_TIMEOUT_MS = 45_000;
+    // Gotowe odpowiedzi błędów wysyłane klientowi
     private static final String ERROR_BAD_GATEWAY = Status.error(Status.BAD_GATEWAY, "Mikroserwis nie zwrócił odpowiedzi");
     private static final String ERROR_TIMEOUT = Status.error(Status.GATEWAY_TIMEOUT, "Mikroserwis nie odpowiedział w czasie");
     private static final String ERROR_UNAVAILABLE = Status.error(Status.SERVICE_UNAVAILABLE, "Usługa chwilowo niedostępna");
@@ -27,7 +34,9 @@ public class API extends BaseNode {
 
     private final String agentHost;
     private final int agentPort;
+    // Para kluczy RSA API (wczytana z pliku) - służy do bezpiecznego odebrania klucza AES od klienta
     private final KeyPair keyPair;
+    // Numeracja żądań wysyłanych do Agenta
     private final AtomicInteger requestId = new AtomicInteger(0);
 
     public API(String[] initArgs) throws Exception {
@@ -43,6 +52,11 @@ public class API extends BaseNode {
         System.out.println("Uruchomiono nowe API");
     }
 
+    /**
+     * Obsługa jednego klienta. Handshake: (1) wysyłamy klucz publiczny API, (2) odbieramy klucz publiczny klienta,
+     * (3) odbieramy klucz AES zaszyfrowany naszym kluczem publicznym i włączamy szyfrowanie kanału.
+     * Następnie w pętli obsługujemy żądania aż do rozłączenia klienta.
+     */
     @Override
     protected void handleTask(Socket socket) {
         String suffix = " " + clientNumber + socket.getRemoteSocketAddress();
@@ -61,11 +75,13 @@ public class API extends BaseNode {
         }
     }
 
+    // Jedno połączenie klienta może zawierać wiele żądań, więc liczymy je w chooseMs, a nie przy akceptacji połączenia
     @Override
     protected boolean countsConnectionsAsRequests() {
         return false;
     }
 
+    /** Rozpoznaje typ żądania klienta i kieruje je do właściwego mikroserwisu; błędne żądania są odrzucane i liczone jako nieprawidłowe. */
     private void chooseMs(String task, Channel client) throws IOException {
         recordRequest();
         String requestType;
@@ -97,6 +113,10 @@ public class API extends BaseNode {
         }
     }
 
+    /**
+     * Przekazuje żądanie do mikroserwisu: pobiera jego adres od Agenta, wysyła żądanie, czeka na odpowiedź
+     * (z limitem czasu) i odsyła ją klientowi. Błędy zamienia na odpowiednie statusy (503/504/502).
+     */
     private void forward(String msName, String request, Channel client) throws IOException {
         MsInfo ms;
         try {
@@ -127,6 +147,7 @@ public class API extends BaseNode {
         client.send(response != null ? response : ERROR_BAD_GATEWAY);
     }
 
+    /** Czy odpowiedź mikroserwisu to odrzucenie żądania (np. zły login) - wtedy liczymy ją jako "invalid". */
     private static boolean isRejection(String response) {
         try {
             return Status.isRejection(Json.getInt(Json.parse(response), "status", 0));
@@ -135,6 +156,7 @@ public class API extends BaseNode {
         }
     }
 
+    /** Pyta Agenta o adres (IP i port) instancji danego mikroserwisu; rzuca IOException, gdy Agent odmówi lub nie odpowie. */
     private MsInfo requestMs(String msName) throws IOException {
         try (Channel agent = new Channel(new Socket(agentHost, agentPort), getMsName(), Peer.AGENT)) {
             agent.getSocket().setSoTimeout(AGENT_TIMEOUT_MS);

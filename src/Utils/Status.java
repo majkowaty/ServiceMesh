@@ -1,5 +1,8 @@
 package Utils;
 
+/**
+ * Kody statusów używane w komunikacji między komponentami (wzorowane na kodach HTTP).
+ */
 public final class Status {
     private Status() {
     }
@@ -15,10 +18,15 @@ public final class Status {
     public static final int SERVICE_UNAVAILABLE = 503;
     public static final int GATEWAY_TIMEOUT = 504;
 
+    /**
+     * Czy status oznacza odrzucone/nieprawidłowe żądanie klienta (a nie awarię serwera).
+     * Takie żądania są liczone osobno jako "invalid" w statystykach ruchu.
+     */
     public static boolean isRejection(int status) {
         return status == BAD_REQUEST || status == UNAUTHORIZED || status == TOO_MANY_REQUESTS;
     }
 
+    /** Buduje gotowy JSON błędu: {"type":"Error","status":...,"message":...}. */
     public static String error(int status, String message) {
         return Json.object("type", "Error", "status", status, "message", message);
     }

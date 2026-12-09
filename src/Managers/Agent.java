@@ -3,6 +3,7 @@ package Managers;
 import Communication.Channel;
 import Communication.HeartbeatMonitor;
 import Communication.Peer;
+import Dns.Dns;
 import Nodes.BaseNode;
 import Utils.Json;
 import Utils.MsInfo;
@@ -10,13 +11,24 @@ import Utils.Status;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+/**
+ * Agent zarządza pulą instancji jednego typu mikroserwisu (API, Login lub Register):
+ * uruchamia je jako osobne procesy, monitoruje heartbeaty, skaluje w górę przy przeciążeniu,
+ * uzupełnia pulę do minimum po awarii, raportuje stan i ruch do Managera oraz
+ * wskazuje (lokalnie lub przez Managera - innego Agenta) instancję, do której ma trafić żądanie.
+ */
 public class Agent extends BaseNode {
+    // Typ usługi -> początek zakresu portów jej instancji
     private static final Map<String, Integer> PORT_BASES = new LinkedHashMap<>();
 
     static {
@@ -25,12 +37,19 @@ public class Agent extends BaseNode {
         PORT_BASES.put("Register", 13111);
     }
 
+    // Ile kolejnych portów przypada na jedną usługę
     private static final int PORT_RANGE = 1000;
     private static final String MS_IP = "localhost";
+    // Maks. czas nawiązywania połączenia z DNS
+    private static final int DNS_CONNECT_TIMEOUT_MS = 500;
+    // Maks. czas oczekiwania, aż nowa instancja zgłosi gotowość
     private static final long START_TIMEOUT_MS = 30_000;
+    // Zwłoka po starcie Agenta przed utworzeniem minimalnej puli (czas na połączenie z Managerem)
     private static final long STARTUP_GRACE_MS = 4_000;
+    // Instancja bez własnego procesu uznawana jest za martwą, gdy milczy dłużej niż 3 interwały
     private static final long SILENCE_TIMEOUT_MS = HeartbeatMonitor.HEARTBEAT_INTERVAL_MS * 3L;
 
+    // Limity czasu zapytań do Managera i do zdalnego Agenta
     private static final int MANAGER_TIMEOUT_MS = 5_000;
     private static final int REMOTE_AGENT_TIMEOUT_MS = 35_000;
 
@@ -39,13 +58,26 @@ public class Agent extends BaseNode {
     private final String managerHost;
     private final int managerPort;
     private final int portBase;
+    // Monitor heartbeatów instancji tej usługi (zarazem rejestr puli)
     private final HeartbeatMonitor monitor;
+    // Blokada chroniąca tworzenie instancji przed wyścigami (np. dwie naraz przy jednym żądaniu)
     private final Object spawnLock = new Object();
     private long lastScaleUp = 0;
+    // Zsumowane liczniki ruchu od ostatniego raportu do Managera
     private final AtomicLong rawRequests = new AtomicLong();
     private final AtomicLong invalidRequests = new AtomicLong();
     private long lastTrafficReport = System.currentTimeMillis();
+    // Porty instancji API zarejestrowanych w DNS w ostatnim przebiegu (używane tylko w wątku reportLoop)
+    private Set<Integer> dnsRegistered = new HashSet<>();
+    // Porty instancji, które trzeba jeszcze wyrejestrować w DNS (ponawiane do skutku)
+    private final Set<Integer> dnsPendingRemoval = new HashSet<>();
+    // Czy DNS jest dostępny (do logowania tylko zmian stanu)
+    private volatile boolean dnsUp = true;
 
+    /**
+     * Argumenty: [0-3] jak w {@link BaseNode}, [4] host Managera, [5] port Managera, [6] typ usługi.
+     * Startuje monitor, wątki węzła oraz wątki dopełniania puli i raportowania.
+     */
     public Agent(String[] initArgs) throws IOException {
         super(initArgs);
         this.managerHost = initArgs[4];
@@ -68,6 +100,7 @@ public class Agent extends BaseNode {
         new Agent(args);
     }
 
+    /** Lista obsługiwanych typów usług (tylko do odczytu). */
     public static Set<String> serviceTypes() {
         return Collections.unmodifiableSet(PORT_BASES.keySet());
     }
@@ -77,6 +110,11 @@ public class Agent extends BaseNode {
         return Peer.MANAGER;
     }
 
+    /**
+     * Obsługuje połączenie od instancji lub innego komponentu. Rozpoznawane wiadomości:
+     * Heartbeat (od instancji), Microservice_request (od API - wybierz instancję przez Managera),
+     * Instance_request (od innego Agenta - zwróć instancję lokalną).
+     */
     @Override
     protected void handleTask(Socket socket) {
         try (Channel peer = new Channel(socket, getMsName(), Peer.MICROSERVICE)) {
@@ -111,6 +149,11 @@ public class Agent extends BaseNode {
         }
     }
 
+    /**
+     * Ustala, gdzie wysłać żądanie do usługi: pyta Managera, który Agent i która instancja są najlepsze,
+     * a następnie prosi ten Agent o adres instancji. Jeśli Manager zawiedzie, a usługa jest własna -
+     * obsługuje żądanie lokalnie (degradacja bez Managera).
+     */
     private String routeViaManager(String service) {
         if (service == null) {
             return Json.object("type", "Microservice_response", "status", Status.BAD_REQUEST,
@@ -143,6 +186,7 @@ public class Agent extends BaseNode {
         }
     }
 
+    /** Przepisuje odpowiedź zdalnego Agenta do formatu odpowiedzi dla API (status + ip/port albo komunikat błędu). */
     private String relay(Map<String, Object> reply) {
         int status = Json.getInt(reply, "status", Status.INTERNAL_ERROR);
         if (status != Status.OK) {
@@ -153,6 +197,10 @@ public class Agent extends BaseNode {
                 "ip", Json.getString(reply, "ip"), "port", Json.getInt(reply, "port", -1));
     }
 
+    /**
+     * Zwraca adres instancji własnej usługi: preferowana jest wskazana nazwą (jeśli gotowa i żywa),
+     * w przeciwnym razie wybierana jest najmniej obciążona lub uruchamiana nowa.
+     */
     private String handleInstanceRequest(String service, String instanceName) {
         if (!serviceType.equals(service)) {
             return Json.object("type", "Microservice_response", "status", Status.NOT_FOUND,
@@ -172,6 +220,7 @@ public class Agent extends BaseNode {
         }
     }
 
+    /** Wysyła żądanie JSON do podanego hosta/portu, czeka na odpowiedź (z limitem czasu) i parsuje ją. */
     private Map<String, Object> request(String host, int port, Peer peer, int timeoutMs, String json) throws IOException {
         try (Channel channel = new Channel(new Socket(host, port), getMsName(), peer)) {
             channel.getSocket().setSoTimeout(timeoutMs);
@@ -184,6 +233,7 @@ public class Agent extends BaseNode {
         }
     }
 
+    /** Dodaje liczniki żądań z heartbeata znanej instancji do sum oczekujących na raport dla Managera. */
     private void accumulateTraffic(Map<String, Object> heartbeat) {
         String name = Json.getString(heartbeat, "name");
         if (name == null || monitor.get(name) == null) {
@@ -193,6 +243,7 @@ public class Agent extends BaseNode {
         invalidRequests.addAndGet(Json.getInt(heartbeat, "invalid", 0));
     }
 
+    /** Wysyła Managerowi zagregowany raport ruchu z minionego okna (żądania ważne = wszystkie - nieprawidłowe) i zeruje liczniki. */
     private void reportTraffic() throws IOException {
         long now = System.currentTimeMillis();
         long windowMs = now - lastTrafficReport;
@@ -201,9 +252,10 @@ public class Agent extends BaseNode {
         long invalid = invalidRequests.getAndSet(0);
         long valid = Math.max(0, raw - invalid);
         supervisor.send(Json.object("type", "Traffic_report", "service", serviceType,
-                "requests", valid, "invalid", invalid, "windowMs", windowMs), false);
+                "requests", valid, "invalid", invalid, "windowMs", windowMs));
     }
 
+    /** Co interwał raportuje Managerowi stan każdej żywej i gotowej instancji oraz zagregowany ruch. */
     private void reportLoop() {
         while (working) {
             try {
@@ -220,7 +272,7 @@ public class Agent extends BaseNode {
                 try {
                     supervisor.send(Json.object("type", "Instance_status", "service", serviceType,
                             "name", entry.getKey(), "port", ms.getPort(),
-                            "load", ms.getLoad(), "requests", ms.getRequests()), false);
+                            "load", ms.getLoad(), "requests", ms.getRequests()));
                 } catch (IOException e) {
                     System.out.println("[Agent]: nie udało się wysłać raportu do Managera: " + e.getMessage());
                     break;
@@ -231,9 +283,80 @@ public class Agent extends BaseNode {
             } catch (IOException e) {
                 System.out.println("[Agent]: nie udało się wysłać raportu ruchu do Managera: " + e.getMessage());
             }
+            syncDns();                                    // aktualizacja wpisów w DNS (tylko Agent API)
         }
     }
 
+    /**
+     * Tylko dla Agenta API: rejestruje w DNS każdą gotową i żywą instancję (z jej obciążeniem), a instancje,
+     * które zniknęły z puli od poprzedniego przebiegu, wyrejestrowuje. Awaria DNS jest tylko logowana
+     * (przy zmianie stanu) i nie wpływa na pracę Agenta - niewysłane wyrejestrowania ponawiamy przy kolejnym przebiegu,
+     * a wpisy nieodświeżane i tak wygasają w DNS same.
+     */
+    private void syncDns() {
+        if (!"API".equals(serviceType)) {
+            return;                                       // pozostałe usługi nie korzystają z DNS
+        }
+        Set<Integer> current = new HashSet<>();           // porty instancji, które są teraz gotowe i żywe
+        List<String> messages = new ArrayList<>();        // wiadomości do wysłania w jednym połączeniu
+        for (MsInfo ms : monitor.snapshot().values()) {
+            if (ms.isReady() && isAlive(ms)) {
+                current.add(ms.getPort());
+                messages.add(Json.object("type", "Dns_register", "ip", ms.getIp(),
+                        "port", ms.getPort(), "load", ms.getLoad()));
+            }
+        }
+        for (Integer port : dnsRegistered) {              // instancje zarejestrowane wcześniej, a już niegotowe/usunięte
+            if (!current.contains(port)) {
+                dnsPendingRemoval.add(port);
+            }
+        }
+        dnsPendingRemoval.removeAll(current);             // instancja, która wróciła, nie wymaga wyrejestrowania
+        for (Integer port : dnsPendingRemoval) {
+            messages.add(Json.object("type", "Dns_deregister", "ip", MS_IP, "port", port));
+        }
+        dnsRegistered = current;                          // zapamiętaj stan na kolejny przebieg
+        if (messages.isEmpty()) {
+            return;
+        }
+        try (Channel dns = new Channel(connectToDns(), getMsName(), Peer.DNS)) {
+            for (String message : messages) {
+                dns.send(message);                 // bez odpowiedzi i bez logowania (wysyłane co interwał)
+            }
+            dnsPendingRemoval.clear();                    // wyrejestrowania dostarczone
+            markDns(true);
+        } catch (IOException e) {
+            markDns(false);                               // DNS niedostępny - Agent działa dalej
+        }
+    }
+
+    /** Otwiera krótkie połączenie z DNS (z limitem czasu nawiązania). */
+    private static Socket connectToDns() throws IOException {
+        Socket socket = new Socket();
+        try {
+            socket.connect(new InetSocketAddress("localhost", Dns.PORT), DNS_CONNECT_TIMEOUT_MS);
+            return socket;
+        } catch (IOException e) {
+            socket.close();
+            throw e;
+        }
+    }
+
+    /** Zapamiętuje dostępność DNS i loguje tylko zmianę stanu. */
+    private void markDns(boolean up) {
+        if (dnsUp == up) {
+            return;
+        }
+        dnsUp = up;
+        System.out.println(up
+                ? "[Agent]: DNS znowu dostępny"
+                : "[Agent]: DNS niedostępny, instancje API nie są rejestrowane (Agent działa dalej)");
+    }
+
+    /**
+     * "Przejmuje" instancję, która wysłała heartbeat, ale nie jest w puli (np. po restarcie Agenta):
+     * rejestruje ją, jeśli nazwa i port pasują do tej usługi.
+     */
     private void adoptIfUnknown(Map<String, Object> heartbeat) {
         String name = Json.getString(heartbeat, "name");
         int port = Json.getInt(heartbeat, "port", -1);
@@ -246,6 +369,10 @@ public class Agent extends BaseNode {
         System.out.println("[Agent]: przejęto instancję " + name);
     }
 
+    /**
+     * Zdobywa gotową instancję: bierze najmniej obciążoną, a gdy żadnej nie ma - czeka na startującą
+     * lub uruchamia nową. Wybór/start jest pod blokadą, samo oczekiwanie na gotowość już poza nią.
+     */
     private MsInfo acquireInstance() throws IOException {
         MsInfo target;
         synchronized (spawnLock) {
@@ -262,6 +389,7 @@ public class Agent extends BaseNode {
         return target;
     }
 
+    /** Zwraca gotową i żywą instancję o najmniejszym obciążeniu (lub null). */
     private MsInfo pickReady() {
         MsInfo best = null;
         for (MsInfo ms : monitor.snapshot().values()) {
@@ -272,6 +400,7 @@ public class Agent extends BaseNode {
         return best;
     }
 
+    /** Szuka instancji, która jest już uruchomiona, ale jeszcze nie zgłosiła gotowości (żeby nie startować kolejnej niepotrzebnie). */
     private MsInfo findStarting() {
         for (MsInfo ms : monitor.snapshot().values()) {
             if (!ms.isReady() && ms.getProcess() != null && ms.getProcess().isAlive()) {
@@ -281,6 +410,7 @@ public class Agent extends BaseNode {
         return null;
     }
 
+    /** Czeka (odpytując co 200 ms), aż instancja będzie gotowa; rzuca wyjątek, gdy padnie lub upłynie limit czasu. */
     private void awaitReady(MsInfo ms) throws IOException {
         long deadline = System.currentTimeMillis() + START_TIMEOUT_MS;
         while (!ms.isReady()) {
@@ -296,6 +426,7 @@ public class Agent extends BaseNode {
         }
     }
 
+    /** Uruchamia nową instancję na wolnym porcie (nazwa: typ_port) i dodaje ją do puli jako jeszcze niegotową. */
     private MsInfo spawnInstance() throws IOException {
         int port = allocatePort();
         String name = serviceType + "_" + port;
@@ -306,6 +437,7 @@ public class Agent extends BaseNode {
         return ms;
     }
 
+    /** Znajduje pierwszy port z zakresu usługi, który nie jest w puli i na którym nikt nie nasłuchuje. */
     private int allocatePort() throws IOException {
         for (int port = portBase; port < portBase + PORT_RANGE; port++) {
             if (!isPortUsedInPool(port) && !isPortReady(MS_IP, port)) {
@@ -315,6 +447,7 @@ public class Agent extends BaseNode {
         throw new IOException("Brak wolnych portów dla " + serviceType);
     }
 
+    /** Czy któraś instancja z puli już używa tego portu. */
     private boolean isPortUsedInPool(int port) {
         for (MsInfo ms : monitor.snapshot().values()) {
             if (ms.getPort() == port) {
@@ -324,6 +457,7 @@ public class Agent extends BaseNode {
         return false;
     }
 
+    /** Czy instancja żyje: dla własnych - po stanie procesu, dla przejętych - po świeżości ostatniego heartbeata. */
     private boolean isAlive(MsInfo ms) {
         if (ms.getProcess() != null) {
             return ms.getProcess().isAlive();
@@ -331,6 +465,7 @@ public class Agent extends BaseNode {
         return System.currentTimeMillis() - ms.getLastHeartbeat() < SILENCE_TIMEOUT_MS;
     }
 
+    /** Sprawdza, czy ktoś nasłuchuje na danym porcie (próba nawiązania połączenia). */
     private boolean isPortReady(String ip, int port) {
         try (Socket testSocket = new Socket(ip, port)) {
             return true;
@@ -339,10 +474,12 @@ public class Agent extends BaseNode {
         }
     }
 
+    /** Tworzy proces mikroserwisu (klasa Nodes.&lt;typ&gt;), podając mu nazwę, port i adres tego Agenta jako nadzorcy. */
     private Process createProcess(String name, int port) throws IOException {
         String classPath = System.getProperty("java.class.path");
         ProcessBuilder pb = new ProcessBuilder(
-                "java", "-cp", classPath,
+                "java", "-Xmx96m", "-Xms16m", "-Xss512k", "-XX:MaxMetaspaceSize=64m", "-XX:+UseSerialGC", // limity pamięci instancji
+                "-cp", classPath,
                 "Nodes." + serviceType,
                 name,
                 String.valueOf(port),
@@ -356,6 +493,7 @@ public class Agent extends BaseNode {
         return pb.start();
     }
 
+    /** Po krótkiej zwłoce startowej tworzy minimalną liczbę instancji. */
     private void ensureMinAfterGrace() {
         try {
             Thread.sleep(STARTUP_GRACE_MS);
@@ -366,6 +504,7 @@ public class Agent extends BaseNode {
         fillToMin();
     }
 
+    /** Dostarcza instancje, aż pula osiągnie minimalny rozmiar z konfiguracji. */
     private void fillToMin() {
         synchronized (spawnLock) {
             while (monitor.snapshot().size() < config.minInstances) {
@@ -379,6 +518,10 @@ public class Agent extends BaseNode {
         }
     }
 
+    /**
+     * Skalowanie w górę: gdy instancja jest przeciążona, dokłada nową - o ile minął cooldown
+     * od poprzedniego skalowania i nie osiągnięto maksymalnej liczby instancji.
+     */
     private void onInstanceOverload(String name, double load) {
         synchronized (spawnLock) {
             long now = System.currentTimeMillis();
@@ -399,6 +542,7 @@ public class Agent extends BaseNode {
         }
     }
 
+    /** Instancja przestała wysyłać heartbeaty: jeśli jej proces nie żyje, usuwa ją z puli i uzupełnia pulę do minimum. */
     private void handleSilent(String name) {
         MsInfo info = monitor.get(name);
         if (info == null) {

@@ -14,6 +14,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Map;
 
+/** Mikroserwis rejestracji: tworzy nowe konta użytkowników w bazie, odrzucając zajęte loginy. */
 public class Register extends BaseNode {
     private final java.util.concurrent.atomic.AtomicInteger mId = new java.util.concurrent.atomic.AtomicInteger(0);
 
@@ -26,6 +27,7 @@ public class Register extends BaseNode {
         new Register(args);
     }
 
+    /** Odbiera jedno żądanie od API, odsyła odpowiedź i zamyka połączenie. */
     @Override
     protected void handleTask(Socket socket) {
         try (Channel api = new Channel(socket, getMsName(), Peer.API)) {
@@ -38,6 +40,7 @@ public class Register extends BaseNode {
         }
     }
 
+    /** Buduje odpowiedź JSON; odrzucenia (np. błędne dane) są liczone jako nieprawidłowe żądania. */
     private String response(int id, int status, String message) {
         if (Status.isRejection(status)) {
             recordInvalid();
@@ -45,6 +48,7 @@ public class Register extends BaseNode {
         return Json.object("type", "Register_response", "id", id, "status", status, "message", message);
     }
 
+    /** Waliduje dane (login i hasło niepuste), rejestruje użytkownika i mapuje wynik na status i komunikat. */
     private String buildResponse(String request) {
         int id = mId.getAndIncrement();
         String username;
@@ -75,6 +79,7 @@ public class Register extends BaseNode {
         }
     }
 
+    /** Czy użytkownik o podanym loginie już istnieje w bazie. */
     private static boolean isRegistered(String login) throws SQLException {
         String query = "SELECT COUNT(*) FROM users WHERE user_name = ?";
         try (Connection db = Db.dbConnect();
@@ -86,6 +91,7 @@ public class Register extends BaseNode {
         }
     }
 
+    /** Dodaje użytkownika; zwraca OK, CONFLICT (login zajęty) lub INTERNAL_ERROR (nic nie wstawiono). */
     private static int registerUser(String login, String password) throws SQLException {
         if (isRegistered(login)) {
             System.out.println("Register: Użytkownik już istnieje: " + login);

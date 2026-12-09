@@ -1,5 +1,11 @@
 package Utils;
+/**
+ * Informacje o pojedynczej instancji mikroserwisu: proces systemowy (jeśli uruchomiony lokalnie),
+ * adres, port oraz stan raportowany heartbeatami (gotowość, obciążenie, liczba żądań, czas ostatniego sygnału).
+ * Pola stanu są {@code volatile}, bo są czytane i zapisywane z wielu wątków.
+ */
 public class MsInfo {
+    // Proces jest null dla instancji "przejętych" (uruchomionych przez kogoś innego)
     Process process;
     String ip;
     int port;
@@ -38,7 +44,9 @@ public class MsInfo {
     public void setPort(int port) {
         this.port = port;
     }
+    // ready = true dopiero po pierwszym heartbeacie (instancja wystartowała i odpowiada)
     private volatile boolean ready;
+    // load w zakresie 0.0-1.0
     private volatile double load;
 
     public boolean isReady() { return ready; }
