@@ -119,6 +119,8 @@ public class Agent extends BaseNode {
     protected void handleTask(Socket socket) {
         try (Channel peer = new Channel(socket, getMsName(), Peer.MICROSERVICE)) {
             String message;
+            // receive(false) = nie loguj automatycznie: heartbeaty przychodzą co 3 s od każdej instancji i zaśmiecałyby
+            // konsolę, więc logujemy ręcznie (logIncoming) tylko wiadomości, które nie są heartbeatami.
             while ((message = peer.receive(false)) != null) {
                 Map<String, Object> msg;
                 try {
@@ -130,14 +132,18 @@ public class Agent extends BaseNode {
                 }
                 String type = Json.getString(msg, "type");
                 if ("Heartbeat".equals(type)) {
+                    // Kolejność ma znaczenie: najpierw ewentualne przejęcie nieznanej instancji, potem zliczenie
+                    // jej ruchu (accumulateTraffic ignoruje instancje spoza puli), na końcu odświeżenie stanu w monitorze
                     adoptIfUnknown(msg);
                     accumulateTraffic(msg);
                     monitor.onHeartbeat(message);
                 } else if ("Microservice_request".equals(type)) {
+                    // Zapytanie od API: "gdzie wysłać żądanie do usługi X?" - decyzję podejmuje Manager (widzi wszystkie Agenty)
                     peer.logIncoming(message);
                     peer.send(routeViaManager(Json.getString(msg, "service")));
                 } else if ("Instance_request".equals(type)) {
-                    peer.setPeer(Peer.AGENT);
+                    // Zapytanie od innego Agenta (wskazanego przez Managera): oddaj adres jednej z naszych instancji.
+                    // Zmieniamy etykietę rozmówcy tylko po to, by log pokazywał prawdziwego nadawcę.
                     peer.logIncoming(message);
                     peer.send(handleInstanceRequest(Json.getString(msg, "service"), Json.getString(msg, "instance")));
                 } else {
@@ -160,6 +166,7 @@ public class Agent extends BaseNode {
                     "message", "brak nazwy usługi");
         }
         try {
+            // Krok 1: Manager wybiera Agenta (i instancję) o najmniejszym obciążeniu dla tej usługi
             Map<String, Object> choice = request(managerHost, managerPort, Peer.MANAGER, MANAGER_TIMEOUT_MS,
                     Json.object("type", "Agent_request", "service", service));
             int status = Json.getInt(choice, "status", Status.INTERNAL_ERROR);
@@ -172,12 +179,14 @@ public class Agent extends BaseNode {
             if (status != Status.OK || agentIp == null || agentPort < 0) {
                 throw new IOException("Manager odmówił: " + Json.getString(choice, "message"));
             }
+            // Krok 2: pytamy wskazanego Agenta o konkretny adres instancji (timeout długi - może ją dopiero uruchamiać)
             Map<String, Object> reply = request(agentIp, agentPort, Peer.AGENT, REMOTE_AGENT_TIMEOUT_MS,
                     Json.object("type", "Instance_request", "service", service,
                             "instance", Json.getString(choice, "instance")));
             return relay(reply);
         } catch (IOException e) {
             System.out.println("[Agent]: nie udało się uzyskać instancji " + service + " przez Managera: " + e.getMessage());
+            // Degradacja: bez Managera obsłużymy tylko własną usługę (z lokalnej puli); cudzej nie znamy
             if (serviceType.equals(service)) {
                 return handleInstanceRequest(service, null);
             }
@@ -207,6 +216,7 @@ public class Agent extends BaseNode {
                     "message", "ten agent nie obsługuje usługi " + service);
         }
         try {
+            // Preferujemy instancję wskazaną przez Managera; jeśli zniknęła lub nie jest gotowa, wybieramy sami
             MsInfo ms = instanceName == null ? null : monitor.get(instanceName);
             if (ms == null || !ms.isReady() || !isAlive(ms)) {
                 ms = acquireInstance();
@@ -375,16 +385,18 @@ public class Agent extends BaseNode {
      */
     private MsInfo acquireInstance() throws IOException {
         MsInfo target;
+        // Blokada obejmuje decyzję "wybierz/uruchom", żeby dwa równoległe żądania nie wystartowały dwóch instancji naraz
         synchronized (spawnLock) {
             MsInfo best = pickReady();
             if (best != null) {
-                return best;
+                return best;                      // najczęstszy przypadek: jest gotowa instancja
             }
-            target = findStarting();
+            target = findStarting();              // jeśli któraś już startuje, dołączamy do czekania zamiast tworzyć kolejną
             if (target == null) {
                 target = spawnInstance();
             }
         }
+        // Czekanie poza blokadą - start JVM trwa sekundy i nie może blokować innych żądań
         awaitReady(target);
         return target;
     }
@@ -525,9 +537,12 @@ public class Agent extends BaseNode {
     private void onInstanceOverload(String name, double load) {
         synchronized (spawnLock) {
             long now = System.currentTimeMillis();
+            // Cooldown: kilka instancji może zgłosić przeciążenie w tym samym czasie - dokładamy jedną naraz,
+            // żeby dać nowej instancji czas na przejęcie części ruchu, zanim ocenimy sytuację ponownie
             if (now - lastScaleUp < config.scaleUpCooldownMs) {
                 return;
             }
+            // Twardy limit instancji chroni maszynę przed wyczerpaniem pamięci
             if (monitor.snapshot().size() >= config.maxInstances) {
                 System.out.println("[Agent]: " + name + " przeciążony (" + load + "), ale osiągnięto limit "
                         + config.maxInstances + " instancji");
@@ -549,6 +564,8 @@ public class Agent extends BaseNode {
             return;
         }
         System.out.println("[Monitor] brak heartbeata od: " + name);
+        // Sam brak heartbeata nie oznacza śmierci (instancja może być chwilowo zajęta) - usuwamy ją dopiero,
+        // gdy jej proces faktycznie nie żyje albo (dla przejętych, bez procesu) nic o nim nie wiemy
         boolean dead = info.getProcess() == null || !info.getProcess().isAlive();
         if (dead) {
             System.out.println("[Monitor] instancja " + name + " nie żyje, usuwam z puli");

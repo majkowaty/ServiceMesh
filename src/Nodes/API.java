@@ -61,11 +61,16 @@ public class API extends BaseNode {
     protected void handleTask(Socket socket) {
         String suffix = " " + clientNumber + socket.getRemoteSocketAddress();
         try (Channel client = new Channel(socket, getMsName(), Peer.CLIENT, suffix)) {
+            // Krok 1: klient dostaje nasz klucz publiczny RSA (niepoufny, może iść jawnym tekstem)
             client.send(Encryption.publicKeyToString(keyPair.getPublic()));
+            // Krok 2: odbieramy klucz publiczny klienta (obecnie tylko walidujemy jego format)
             Encryption.stringToPublicKey(client.receive());
+            // Krok 3: klucz sesyjny AES przychodzi zaszyfrowany naszym kluczem publicznym - tylko my odszyfrujemy go prywatnym
             SecretKey aes = Encryption.decryptKey(keyPair.getPrivate(), client.receive());
+            // Od tego momentu cała komunikacja z klientem idzie zaszyfrowana AES (szybsze niż RSA)
             client.enableEncryption(aes);
 
+            // Pętla sesji: jedno połączenie obsługuje wiele żądań, aż klient się rozłączy (receive() == null)
             String clientRequest;
             while ((clientRequest = client.receive()) != null) {
                 chooseMs(clientRequest, client);
@@ -83,8 +88,10 @@ public class API extends BaseNode {
 
     /** Rozpoznaje typ żądania klienta i kieruje je do właściwego mikroserwisu; błędne żądania są odrzucane i liczone jako nieprawidłowe. */
     private void chooseMs(String task, Channel client) throws IOException {
+        // Każde żądanie klienta liczymy do obciążenia (także te, które zaraz odrzucimy)
         recordRequest();
         String requestType;
+        // Walidacja: treść musi być poprawnym JSON-em z polem "type"; w przeciwnym razie 400 i licznik "invalid"
         try {
             requestType = Json.getString(Json.parse(task), "type");
         } catch (IOException e) {
@@ -118,6 +125,7 @@ public class API extends BaseNode {
      * (z limitem czasu) i odsyła ją klientowi. Błędy zamienia na odpowiednie statusy (503/504/502).
      */
     private void forward(String msName, String request, Channel client) throws IOException {
+        // Krok 1: Agent wskazuje, która instancja mikroserwisu ma obsłużyć żądanie (może ją w tym celu uruchomić)
         MsInfo ms;
         try {
             ms = requestMs(msName);
@@ -127,6 +135,8 @@ public class API extends BaseNode {
             return;
         }
 
+        // Krok 2: krótkie, osobne połączenie do mikroserwisu - jedno żądanie, jedna odpowiedź.
+        // Rozróżniamy: timeout (504), brak odpowiedzi/błąd sieci (502) - klient dostaje czytelny status.
         String response;
         try (Channel microservice = new Channel(new Socket(ms.getIp(), ms.getPort()), getMsName(), Peer.MICROSERVICE)) {
             microservice.getSocket().setSoTimeout(MS_RESPONSE_TIMEOUT_MS);
@@ -141,6 +151,8 @@ public class API extends BaseNode {
             client.send(ERROR_BAD_GATEWAY);
             return;
         }
+        // Krok 3: odrzucenie biznesowe mikroserwisu (np. zły login, 400/401/429) liczymy jako "invalid",
+        // dzięki czemu Forecaster może je odfiltrować z ruchu do prognozy
         if (response != null && isRejection(response)) {
             recordInvalid();
         }
@@ -161,11 +173,13 @@ public class API extends BaseNode {
         try (Channel agent = new Channel(new Socket(agentHost, agentPort), getMsName(), Peer.AGENT)) {
             agent.getSocket().setSoTimeout(AGENT_TIMEOUT_MS);
             agent.send(Json.object("type", "Microservice_request", "id", requestId.getAndIncrement(), "service", msName));
+            // Długi timeout (AGENT_TIMEOUT_MS), bo gdy brak wolnej instancji Agent uruchamia nową JVM
             String response = agent.receive();
             if (response == null) {
                 throw new IOException("Agent zamknął połączenie");
             }
             Map<String, Object> reply = Json.parse(response);
+            // Odpowiedź musi mieć status OK oraz poprawny adres - inaczej traktujemy to jak brak usługi
             String ip = Json.getString(reply, "ip");
             int port = Json.getInt(reply, "port", -1);
             if (Json.getInt(reply, "status", Status.INTERNAL_ERROR) != Status.OK || ip == null || port < 0) {

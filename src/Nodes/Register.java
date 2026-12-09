@@ -53,6 +53,7 @@ public class Register extends BaseNode {
         int id = mId.getAndIncrement();
         String username;
         String password;
+        // Krok 1: walidacja formatu JSON i obecności pól login/password (inaczej 400)
         try {
             Map<String, Object> msg = Json.parse(request);
             username = Json.getString(msg, "login");
@@ -63,6 +64,8 @@ public class Register extends BaseNode {
         if (username == null || username.isEmpty() || password == null || password.isEmpty()) {
             return response(id, Status.BAD_REQUEST, "Brak loginu lub hasła");
         }
+        // Krok 2: próba rejestracji; wynik (kod statusu) zamieniamy na komunikat zrozumiały dla klienta:
+        // OK = konto utworzone, CONFLICT (409) = login zajęty, reszta = błąd serwera
         try {
             int status = registerUser(username, password);
             switch (status) {
@@ -93,6 +96,8 @@ public class Register extends BaseNode {
 
     /** Dodaje użytkownika; zwraca OK, CONFLICT (login zajęty) lub INTERNAL_ERROR (nic nie wstawiono). */
     private static int registerUser(String login, String password) throws SQLException {
+        // Najpierw sprawdzamy, czy login jest wolny. Uwaga: sprawdzenie i INSERT nie są jedną transakcją, więc przy
+        // dwóch równoczesnych rejestracjach tego samego loginu decyduje ewentualne ograniczenie UNIQUE w bazie.
         if (isRegistered(login)) {
             System.out.println("Register: Użytkownik już istnieje: " + login);
             return Status.CONFLICT;

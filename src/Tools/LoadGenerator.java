@@ -97,6 +97,8 @@ public class LoadGenerator {
         }
         System.out.println("[LoadGenerator] start: " + rate + " req/s przez " + durationSec + " s");
 
+        // Natężenie (req/s) = nowi klienci na sekundę x średnia liczba żądań na klienta,
+        // więc częstość pojawiania się klientów wyliczamy dzieląc zadane natężenie przez średnią długość sesji
         double meanRequests = (MIN_REQUESTS + MAX_REQUESTS) / 2.0;
         double arrivalsPerSec = rate / meanRequests;       // tyle nowych klientów na sekundę daje zadane natężenie
         Random random = new Random();
@@ -117,6 +119,8 @@ public class LoadGenerator {
                 } else {
                     sessionsRejected.incrementAndGet();     // za dużo jednoczesnych klientów - pomijamy
                 }
+                // Odstępy między przybyciami o rozkładzie wykładniczym (odwrotność dystrybuanty) = proces Poissona,
+                // czyli ruch "losowy jak w realu", a nie metronom z równymi odstępami
                 nextArrival += (long) (-Math.log(1 - random.nextDouble()) / arrivalsPerSec * 1000);
             }
         }                                                  // zamknięcie puli czeka na zakończenie sesji
@@ -131,6 +135,7 @@ public class LoadGenerator {
         Random random = new Random();
         Socket socket = null;
         try {
+            // Faza 1: połączenie z API (adres z DNS) i handshake identyczny jak w prawdziwym Client
             socket = connectToApi();
             socket.setSoTimeout(API_TIMEOUT_MS);
             PrintWriter out = new PrintWriter(socket.getOutputStream(), true);
@@ -141,6 +146,7 @@ public class LoadGenerator {
             SecretKey aes = enc.generateKey();
             out.println(enc.encryptKey(apiKey, aes));
 
+            // Faza 2: losowa liczba żądań w sesji, każde poprzedzone "czasem do namysłu" użytkownika (rozkład wykładniczy)
             int requests = MIN_REQUESTS + random.nextInt(MAX_REQUESTS - MIN_REQUESTS + 1);
             for (int i = 0; i < requests; i++) {
                 Thread.sleep((long) (-Math.log(1 - random.nextDouble()) * THINK_MS));
@@ -148,6 +154,7 @@ public class LoadGenerator {
                     break;                                  // faza ruchu się skończyła
                 }
                 String[] account = accounts.get(random.nextInt(accounts.size()));
+                // Indeks sekundy testu - statystyki liczymy w kubełkach po sekundzie od startu fazy ruchu
                 int sec = (int) Math.min(MAX_SECONDS - 1, (System.currentTimeMillis() - testStart) / 1000);
                 if (sec < 0) {
                     sec = 0;
@@ -161,6 +168,7 @@ public class LoadGenerator {
                     if (line == null) {
                         throw new IOException("zamkniete");
                     }
+                    // Opóźnienie mierzymy od wysłania żądania do odebrania pełnej odpowiedzi; sukces = status 200
                     int status = Json.getInt(Json.parse(Encryption.decrypt(line, aes)), "status", 0);
                     long ms = (System.nanoTime() - t0) / 1_000_000;
                     latencies.add(ms);
@@ -184,6 +192,7 @@ public class LoadGenerator {
         } catch (Exception e) {
             countError("sesja: " + e.getClass().getSimpleName());
         } finally {
+            // Zawsze sprzątamy: zamknięcie gniazda, aktualizacja liczników i zwolnienie miejsca w limicie jednoczesnych klientów
             if (socket != null) {
                 try {
                     socket.close();

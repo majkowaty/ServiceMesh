@@ -39,6 +39,8 @@ public class Encryption {
     }
     /** Szyfruje klucz AES kluczem publicznym RSA odbiorcy (wynik w Base64). */
     public String encryptKey(PublicKey publicKey, SecretKey aes) throws Exception {
+        // RSA szyfruje tylko krótkie dane (limit zależy od rozmiaru klucza), dlatego tak przesyłamy wyłącznie 16-bajtowy klucz AES,
+        // a właściwe wiadomości szyfrujemy już szybkim AES-em
         Cipher cipher = Cipher.getInstance("RSA");
         cipher.init(Cipher.ENCRYPT_MODE, publicKey);
         byte[] encryptedKey = cipher.doFinal(aes.getEncoded());
@@ -85,6 +87,8 @@ public class Encryption {
 
     /** Szyfruje wiadomość kluczem sesyjnym AES i koduje wynik do Base64 (jedna linia tekstu). */
     public static String encrypt(String strToEncrypt, SecretKey secretKey) throws Exception {
+        // "AES" bez podanego trybu to w praktyce AES/ECB/PKCS5Padding - wystarcza do tego projektu, ale ECB zawsze
+        // szyfruje te same dane do tego samego szyfrogramu (do poważnych zastosowań lepszy byłby tryb GCM)
         Cipher cipher = Cipher.getInstance("AES");
         cipher.init(Cipher.ENCRYPT_MODE, secretKey);
         byte[] encryptedBytes = cipher.doFinal(strToEncrypt.getBytes());

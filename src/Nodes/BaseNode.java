@@ -60,9 +60,13 @@ public abstract class BaseNode {
         this.msName = initArgs[0];
         this.myPort = Integer.parseInt(initArgs[1]);
         System.out.println(getMsName());
+        // Najpierw otwieramy własny port - jeśli jest zajęty, konstruktor rzuci wyjątek i proces od razu padnie,
+        // zanim zdążymy zgłosić się nadzorcy jako "żywy".
         serverSocket = new ServerSocket(myPort);
+        // Adres nadzorcy zapamiętujemy, bo będzie potrzebny przy ponownym łączeniu po zerwaniu połączenia
         this.supervisorHost = initArgs[2];
         this.supervisorPort = Integer.parseInt(initArgs[3]);
+        // Połączenie z nadzorcą jest otwarte przez cały czas życia węzła; służy do heartbeatów i poleceń (StopWorking)
         supervisor = new Channel(new Socket(supervisorHost, supervisorPort), msName, supervisorPeer());
     }
 
@@ -90,10 +94,13 @@ public abstract class BaseNode {
     private void handleClientLoop() {
         while (working) {
             try {
+                // Blokuje do momentu przyjścia nowego połączenia
                 Socket clientSocket = serverSocket.accept();
+                // Mikroserwisy (Login/Register) obsługują jedno żądanie na połączenie, więc połączenie = żądanie
                 if (countsConnectionsAsRequests()) {
                     recordRequest();
                 }
+                // Każde połączenie w osobnym wątku, żeby wolny klient nie blokował przyjmowania kolejnych
                 new Thread(() -> handleTask(clientSocket)).start();
             } catch (IOException e) {
                 if (working) {
@@ -111,8 +118,10 @@ public abstract class BaseNode {
         while (working) {
             try {
                 String message;
+                // receive() zwraca null, gdy nadzorca zamknął połączenie - wtedy wychodzimy z pętli i próbujemy się połączyć ponownie
                 while ((message = supervisor.receive()) != null) {
                     if (message.contains("StopWorking")) {
+                        // Polecenie zamknięcia: najpierw zatrzymujemy pozostałe pętle, potem informujemy nadzorcę i kończymy proces
                         working = false;
                         supervisor.send("zamykam strumienie i kończę działanie");
                         supervisor.close();
@@ -135,6 +144,7 @@ public abstract class BaseNode {
 
     /** Ponawia łączenie z nadzorcą co sekundę do upływu limitu; po sukcesie od razu wysyła heartbeat. */
     private boolean reconnectSupervisor() {
+        // Zamykamy stary, martwy kanał, żeby nie wyciekał deskryptor gniazda
         try {
             supervisor.close();
         } catch (IOException ignored) {
@@ -145,6 +155,7 @@ public abstract class BaseNode {
                 Thread.sleep(SUPERVISOR_RECONNECT_DELAY_MS);
                 supervisor = new Channel(new Socket(supervisorHost, supervisorPort), msName, supervisorPeer());
                 System.out.println("[" + msName + "] połączenie z nadzorcą odnowione");
+                // Od razu zgłaszamy się nadzorcy (bez czekania na kolejny interwał), z obciążeniem 0 - nie znamy jeszcze stanu
                 supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort, "load", 0.0));
                 return true;
             } catch (IOException e) {
@@ -160,6 +171,8 @@ public abstract class BaseNode {
     private void heartbeatLoop() {
         while (working) {
             try {
+                // getAndSet(0) atomowo odczytuje i zeruje licznik, więc żądanie przychodzące w trakcie
+                // wysyłania nie zginie - trafi do następnego interwału
                 int requests = requestsInInterval.getAndSet(0);
                 int invalid = invalidInInterval.getAndSet(0);
                 supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort,

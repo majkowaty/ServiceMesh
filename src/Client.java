@@ -118,13 +118,18 @@ public class Client {
 
         /** Wysyła zaszyfrowane żądanie i zwraca odszyfrowaną odpowiedź; przy braku połączenia zwraca JSON z błędem 503. */
         String exchange(String request) {
+            // Maksymalnie 2 próby: pierwsza na istniejącej sesji, druga po ponownym otwarciu (nowy DNS + nowy handshake).
+            // Dłuższe ponawianie mogłoby dublować żądania (np. rejestrację), więc nie ponawiamy więcej niż raz.
             for (int attempt = 0; attempt < 2; attempt++) {
                 try {
+                    // Sesja otwierana leniwie: przy pierwszym żądaniu albo po zerwaniu poprzedniej
                     if (socket == null) {
                         open();
                     }
+                    // Żądanie szyfrujemy kluczem AES uzgodnionym w handshake'u; odpowiedź przychodzi też zaszyfrowana
                     out.println(enc.encrypt(request, aes));
                     String line = in.readLine();
+                    // null z readLine() = serwer zamknął połączenie (np. instancja API została wyłączona)
                     if (line == null) {
                         throw new IOException("API zamknęło połączenie");
                     }
@@ -141,8 +146,12 @@ public class Client {
             socket = connectToApi();
             out = new PrintWriter(socket.getOutputStream(), true);
             in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+            // 1) serwer wysyła swój klucz publiczny RSA jako pierwszą linię
             PublicKey apiPublicKey = Encryption.stringToPublicKey(in.readLine());
+            // 2) odsyłamy własny klucz publiczny (trwały, powiązany z loginem)
             out.println(Encryption.publicKeyToString(clientKeyPair.getPublic()));
+            // 3) losujemy nowy klucz sesyjny AES i wysyłamy go zaszyfrowanego kluczem publicznym API -
+            //    odczytać go może tylko API; od tej chwili obie strony szyfrują wiadomości AES-em
             enc = new Encryption();
             aes = enc.generateKey();
             out.println(enc.encryptKey(apiPublicKey, aes));

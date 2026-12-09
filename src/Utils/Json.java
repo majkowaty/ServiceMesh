@@ -145,6 +145,7 @@ public final class Json {
                 pos++;
                 return map;
             }
+            // Pętla po parach "klucz": wartość; po każdej parze oczekujemy przecinka (dalej) albo '}' (koniec obiektu)
             while (true) {
                 skipWs();
                 String key = parseString();
@@ -186,6 +187,8 @@ public final class Json {
                 pos += 4;
                 return null;
             }
+            // Liczba: zbieramy kolejne znaki dozwolone w zapisie liczbowym (cyfry, znak, kropka, wykładnik),
+            // a poprawność całości sprawdza dopiero Double.parseDouble
             int start = pos;
             while (pos < s.length() && "+-0123456789.eE".indexOf(s.charAt(pos)) >= 0) {
                 pos++;
@@ -230,6 +233,7 @@ public final class Json {
                     case 'b': sb.append('\b'); break;
                     case 'f': sb.append('\f'); break;
                     case 'u':
+                        // \\uXXXX: cztery cyfry szesnastkowe to kod znaku Unicode; sprawdzamy, czy jest ich dość w tekście
                         if (pos + 4 > s.length()) {
                             throw new IOException("Nieprawidłowy escape \\u w JSON");
                         }

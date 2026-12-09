@@ -63,6 +63,7 @@ public class Login extends BaseNode {
         int id = mId.getAndIncrement();
         String login;
         String password;
+        // Krok 1: walidacja formatu - żądanie musi być JSON-em z polami login i password (inaczej 400)
         try {
             Map<String, Object> msg = Json.parse(request);
             login = Json.getString(msg, "login");
@@ -74,13 +75,18 @@ public class Login extends BaseNode {
             return response(id, Status.BAD_REQUEST, "Brak loginu lub hasła", 0);
         }
 
+        // Krok 2: blokada sprawdzana PRZED zapytaniem do bazy - zablokowany login nie obciąża bazy
+        // i nie pozwala atakującemu zgadywać hasła (odpowiedź 429 z czasem, po którym można ponowić)
         long waitMs = remainingLockMs(login);
         if (waitMs > 0) {
+            // Zaokrąglamy w górę do pełnych sekund, żeby klient nie ponowił próby o ułamek za wcześnie
             long seconds = (waitMs + 999) / 1000;
             System.out.println("Login: zablokowana próba logowania dla: " + login + " (jeszcze " + seconds + " s)");
             return response(id, Status.TOO_MANY_REQUESTS, "Zbyt wiele nieudanych prób logowania", seconds);
         }
 
+        // Krok 3: weryfikacja w bazie. Sukces kasuje licznik porażek, porażka go zwiększa (po FREE_ATTEMPTS następuje blokada).
+        // Błąd bazy to 500 i nie jest liczony jako próba użytkownika.
         try {
             if (tryLogin(login, password)) {
                 attempts.remove(login);
@@ -112,10 +118,13 @@ public class Login extends BaseNode {
         if (state == null) {
             return 0;
         }
+        // Synchronizacja na stanie danego loginu - kilka wątków może jednocześnie obsługiwać ten sam login
         synchronized (state) {
+            // Dopóki limit "darmowych" prób nie został przekroczony, blokady nie ma
             if (state.failures < FREE_ATTEMPTS) {
                 return 0;
             }
+            // Blokada trwa RETRY_INTERVAL_MS od ostatniej porażki; po jej upływie wynik to 0 (kolejna próba dozwolona)
             long elapsed = System.currentTimeMillis() - state.lastFailure;
             return Math.max(0, RETRY_INTERVAL_MS - elapsed);
         }
