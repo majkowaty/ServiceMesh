@@ -23,8 +23,9 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 /**
  * Agent zarządza pulą instancji jednego typu mikroserwisu (API, Login lub Register):
- * uruchamia je jako osobne procesy, monitoruje heartbeaty, skaluje w górę przy przeciążeniu,
- * uzupełnia pulę do minimum po awarii, raportuje stan i ruch do Managera oraz
+ * uruchamia je jako osobne procesy i je "podtrzymuje" (monitoruje heartbeaty, resetuje instancje, które padły
+ * lub się zawiesiły), a o liczbie instancji nie decyduje - uruchamia i wygasza je na rozkaz Managera
+ * ({@code Start_instance}, {@code Stop_instance}). Raportuje stan i ruch do Managera oraz
  * wskazuje (lokalnie lub przez Managera - innego Agenta) instancję, do której ma trafić żądanie.
  */
 public class Agent extends BaseNode {
@@ -44,8 +45,6 @@ public class Agent extends BaseNode {
     private static final int DNS_CONNECT_TIMEOUT_MS = 500;
     // Maks. czas oczekiwania, aż nowa instancja zgłosi gotowość
     private static final long START_TIMEOUT_MS = 30_000;
-    // Zwłoka po starcie Agenta przed utworzeniem minimalnej puli (czas na połączenie z Managerem)
-    private static final long STARTUP_GRACE_MS = 4_000;
     // Instancja bez własnego procesu uznawana jest za martwą, gdy milczy dłużej niż 3 interwały
     private static final long SILENCE_TIMEOUT_MS = HeartbeatMonitor.HEARTBEAT_INTERVAL_MS * 3L;
 
@@ -59,14 +58,17 @@ public class Agent extends BaseNode {
     private final int managerPort;
     private final int portBase;
     // Monitor heartbeatów instancji tej usługi (zarazem rejestr puli)
-    private final HeartbeatMonitor monitor;
+    final HeartbeatMonitor monitor;
     // Blokada chroniąca tworzenie instancji przed wyścigami (np. dwie naraz przy jednym żądaniu)
     private final Object spawnLock = new Object();
-    private long lastScaleUp = 0;
     // Zsumowane liczniki ruchu od ostatniego raportu do Managera
     private final AtomicLong rawRequests = new AtomicLong();
     private final AtomicLong invalidRequests = new AtomicLong();
     private long lastTrafficReport = System.currentTimeMillis();
+    // Nazwy instancji wygaszonych przez skalowanie w dół -> moment wygaszenia (ich spóźnione heartbeaty są ignorowane)
+    final Map<String, Long> retired = new java.util.concurrent.ConcurrentHashMap<>();
+    // Kanały długo żyjących połączeń instancji (z ostatniego heartbeata) - służą do wysłania im StopWorking przy wygaszaniu
+    final Map<String, Channel> channels = new java.util.concurrent.ConcurrentHashMap<>();
     // Porty instancji API zarejestrowanych w DNS w ostatnim przebiegu (używane tylko w wątku reportLoop)
     private Set<Integer> dnsRegistered = new HashSet<>();
     // Porty instancji, które trzeba jeszcze wyrejestrować w DNS (ponawiane do skutku)
@@ -89,10 +91,9 @@ public class Agent extends BaseNode {
         }
         this.portBase = base;
         this.config = ServiceConfig.forService(serviceType);
-        this.monitor = new HeartbeatMonitor(this::onInstanceOverload, this::handleSilent);
+        this.monitor = new HeartbeatMonitor((name, load) -> { }, this::handleSilent);
         monitor.start();
         start();
-        new Thread(this::ensureMinAfterGrace, msName + "-pool-init").start();
         new Thread(this::reportLoop, msName + "-report").start();
     }
 
@@ -132,9 +133,15 @@ public class Agent extends BaseNode {
                 }
                 String type = Json.getString(msg, "type");
                 if ("Heartbeat".equals(type)) {
+                    if (isRetired(Json.getString(msg, "name"))) {
+                        continue;                         // instancja już wygaszona - jej resztkowy heartbeat pomijamy
+                    }
                     // Kolejność ma znaczenie: najpierw ewentualne przejęcie nieznanej instancji, potem zliczenie
                     // jej ruchu (accumulateTraffic ignoruje instancje spoza puli), na końcu odświeżenie stanu w monitorze
                     adoptIfUnknown(msg);
+                    if (Json.getString(msg, "name") != null) {
+                        channels.put(Json.getString(msg, "name"), peer);   // zapamiętaj kanał instancji (do ewentualnego StopWorking)
+                    }
                     accumulateTraffic(msg);
                     monitor.onHeartbeat(message);
                 } else if ("Microservice_request".equals(type)) {
@@ -297,13 +304,89 @@ public class Agent extends BaseNode {
         }
     }
 
+    /**
+     * Rozkazy od Managera (przychodzą kanałem nadzorcy). Agent nie decyduje o liczbie instancji - wykonuje:
+     * {@code Start_instance} (uruchom nową instancję) i {@code Stop_instance} (wygaś wskazaną instancję).
+     * Samodzielnie reaguje tylko na anomalie (patrz {@link #handleSilent}).
+     */
+    @Override
+    protected void onSupervisorMessage(String message) {
+        try {
+            Map<String, Object> msg = Json.parse(message);
+            String type = Json.getString(msg, "type");
+            if ("Start_instance".equals(type)) {
+                startOrdered();
+            } else if ("Stop_instance".equals(type)) {
+                stopOrdered(Json.getString(msg, "name"));
+            }
+        } catch (IOException e) {
+            System.out.println("[Agent]: nieprawidłowy rozkaz od Managera: " + e.getMessage());
+        }
+    }
+
+    /** Wykonuje rozkaz uruchomienia instancji (z twardym limitem {@code maxInstances} jako zabezpieczeniem zasobów). */
+    void startOrdered() {
+        synchronized (spawnLock) {
+            if (monitor.snapshot().size() >= config.maxInstances) {
+                System.out.println("[Agent]: rozkaz uruchomienia pominięty - limit " + config.maxInstances + " instancji");
+                return;
+            }
+            try {
+                spawnInstance();
+            } catch (IOException e) {
+                System.out.println("[Agent]: nie udało się wykonać rozkazu uruchomienia: " + e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Wykonuje rozkaz wygaszenia instancji: usuwa ją z puli (żeby monitor nie uznał tego za awarię i jej nie odtwarzał),
+     * prosi ją o zamknięcie (StopWorking), a proces dodatkowo zatrzymuje, jeśli go zna. Następnie od razu aktualizuje DNS.
+     */
+    void stopOrdered(String name) {
+        if (name == null) {
+            return;
+        }
+        MsInfo ms;
+        synchronized (spawnLock) {
+            ms = monitor.get(name);
+            if (ms == null) {
+                return;
+            }
+            retired.put(name, System.currentTimeMillis());   // jej ostatnie heartbeaty mają być ignorowane
+            monitor.remove(name);
+        }
+        Channel channel = channels.remove(name);
+        if (channel != null) {
+            try {
+                channel.send("StopWorking");
+            } catch (IOException ignored) {
+            }
+        }
+        if (ms.getProcess() != null) {
+            ms.getProcess().destroy();
+        }
+        System.out.println("[Agent]: wygaszono instancję " + name + " na rozkaz Managera");
+        syncDns();                                        // wpis w DNS ma zniknąć od razu, nie dopiero w następnym cyklu
+    }
+    /** Czy instancja została niedawno wygaszona (wpisy starsze niż minuta są czyszczone; port bywa potem użyty ponownie). */
+    private boolean isRetired(String name) {
+        if (name == null) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        retired.values().removeIf(t -> now - t > 60_000);
+        Long at = retired.get(name);
+        return at != null && now - at < 10_000;           // ignorujemy tylko krótko - nowa instancja na tym porcie ma działać normalnie
+    }
+
     /**
      * Tylko dla Agenta API: rejestruje w DNS każdą gotową i żywą instancję (z jej obciążeniem), a instancje,
      * które zniknęły z puli od poprzedniego przebiegu, wyrejestrowuje. Awaria DNS jest tylko logowana
      * (przy zmianie stanu) i nie wpływa na pracę Agenta - niewysłane wyrejestrowania ponawiamy przy kolejnym przebiegu,
      * a wpisy nieodświeżane i tak wygasają w DNS same.
      */
-    private void syncDns() {
+    private synchronized void syncDns() {
         if (!"API".equals(serviceType)) {
             return;                                       // pozostałe usługi nie korzystają z DNS
         }
@@ -444,6 +527,7 @@ public class Agent extends BaseNode {
         String name = serviceType + "_" + port;
         Process process = createProcess(name, port);
         MsInfo ms = new MsInfo(process, MS_IP, port);
+        retired.remove(name);                             // port może być użyty ponownie po wygaszeniu - nowa instancja ma być słuchana
         monitor.register(name, ms);
         System.out.println("[Agent]: uruchomiono instancję " + name);
         return ms;
@@ -487,7 +571,7 @@ public class Agent extends BaseNode {
     }
 
     /** Tworzy proces mikroserwisu (klasa Nodes.&lt;typ&gt;), podając mu nazwę, port i adres tego Agenta jako nadzorcy. */
-    private Process createProcess(String name, int port) throws IOException {
+    Process createProcess(String name, int port) throws IOException {
         String classPath = System.getProperty("java.class.path");
         ProcessBuilder pb = new ProcessBuilder(
                 "java", "-Xmx96m", "-Xms16m", "-Xss512k", "-XX:MaxMetaspaceSize=64m", "-XX:+UseSerialGC", // limity pamięci instancji
@@ -505,72 +589,39 @@ public class Agent extends BaseNode {
         return pb.start();
     }
 
-    /** Po krótkiej zwłoce startowej tworzy minimalną liczbę instancji. */
-    private void ensureMinAfterGrace() {
-        try {
-            Thread.sleep(STARTUP_GRACE_MS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return;
-        }
-        fillToMin();
-    }
-
-    /** Dostarcza instancje, aż pula osiągnie minimalny rozmiar z konfiguracji. */
-    private void fillToMin() {
-        synchronized (spawnLock) {
-            while (monitor.snapshot().size() < config.minInstances) {
-                try {
-                    spawnInstance();
-                } catch (IOException e) {
-                    System.out.println("[Agent]: nie udało się uruchomić instancji " + serviceType + ": " + e.getMessage());
-                    return;
-                }
-            }
-        }
-    }
-
-    /**
-     * Skalowanie w górę: gdy instancja jest przeciążona, dokłada nową - o ile minął cooldown
-     * od poprzedniego skalowania i nie osiągnięto maksymalnej liczby instancji.
-     */
-    private void onInstanceOverload(String name, double load) {
-        synchronized (spawnLock) {
-            long now = System.currentTimeMillis();
-            // Cooldown: kilka instancji może zgłosić przeciążenie w tym samym czasie - dokładamy jedną naraz,
-            // żeby dać nowej instancji czas na przejęcie części ruchu, zanim ocenimy sytuację ponownie
-            if (now - lastScaleUp < config.scaleUpCooldownMs) {
-                return;
-            }
-            // Twardy limit instancji chroni maszynę przed wyczerpaniem pamięci
-            if (monitor.snapshot().size() >= config.maxInstances) {
-                System.out.println("[Agent]: " + name + " przeciążony (" + load + "), ale osiągnięto limit "
-                        + config.maxInstances + " instancji");
-                return;
-            }
-            try {
-                spawnInstance();
-                lastScaleUp = now;
-            } catch (IOException e) {
-                System.out.println("[Agent]: nie udało się dołożyć instancji " + serviceType + ": " + e.getMessage());
-            }
-        }
-    }
-
-    /** Instancja przestała wysyłać heartbeaty: jeśli jej proces nie żyje, usuwa ją z puli i uzupełnia pulę do minimum. */
-    private void handleSilent(String name) {
-        MsInfo info = monitor.get(name);
-        if (info == null) {
-            return;
-        }
-        System.out.println("[Monitor] brak heartbeata od: " + name);
-        // Sam brak heartbeata nie oznacza śmierci (instancja może być chwilowo zajęta) - usuwamy ją dopiero,
-        // gdy jej proces faktycznie nie żyje albo (dla przejętych, bez procesu) nic o nim nie wiemy
-        boolean dead = info.getProcess() == null || !info.getProcess().isAlive();
-        if (dead) {
-            System.out.println("[Monitor] instancja " + name + " nie żyje, usuwam z puli");
-            monitor.remove(name);
-            fillToMin();
-        }
-    }
-}
+    /**
+     * Anomalie obsługiwane samodzielnie przez Agenta ("podtrzymywanie"): instancja, której proces padł albo która
+     * zawiesiła się (proces żyje, ale od dawna nie wysyła heartbeatów), jest usuwana z puli i zastępowana nową.
+     * Instancja, która dopiero startuje, dostaje na uruchomienie {@code START_TIMEOUT_MS}.
+     */
+    void handleSilent(String name) {
+        MsInfo info = monitor.get(name);
+        if (info == null) {
+            return;
+        }
+        Process process = info.getProcess();
+        boolean dead = process == null || !process.isAlive();
+        boolean hung = !dead && (info.isReady()
+                || System.currentTimeMillis() - info.getLastHeartbeat() > START_TIMEOUT_MS);
+        if (!dead && !hung) {
+            return;                                       // jeszcze startuje - dajemy jej czas
+        }
+        synchronized (spawnLock) {
+            if (monitor.get(name) != info) {
+                return;                                   // w międzyczasie już obsłużona (np. wygaszona rozkazem)
+            }
+            System.out.println("[Monitor] instancja " + name + (dead ? " nie żyje" : " zawiesiła się") + ", resetuję");
+            retired.put(name, System.currentTimeMillis());
+            monitor.remove(name);
+            channels.remove(name);
+            if (hung) {
+                process.destroyForcibly();                // zawieszony proces trzeba zabić, zanim uruchomimy zastępcę
+            }
+            try {
+                spawnInstance();                          // reset: w miejsce padniętej wchodzi nowa (liczba instancji bez zmian)
+            } catch (IOException e) {
+                System.out.println("[Agent]: nie udało się zastąpić instancji " + name + ": " + e.getMessage());
+            }
+        }
+        syncDns();
+    }}

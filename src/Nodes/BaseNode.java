@@ -127,6 +127,8 @@ public abstract class BaseNode {
                         supervisor.close();
                         System.exit(0);
                     }
+                    // Pozostałe polecenia nadzorcy (np. Agent dostaje od Managera rozkazy uruchomienia/wygaszenia instancji)
+                    onSupervisorMessage(message);
                 }
             } catch (Exception e) {
                 System.out.println("Socket nadzorcy zamknięty: " + e.getMessage());
@@ -140,6 +142,10 @@ public abstract class BaseNode {
                 System.exit(1);
             }
         }
+    }
+
+    /** Wiadomość od nadzorcy inna niż "StopWorking"; domyślnie ignorowana, podklasy (Agent) ją obsługują. */
+    protected void onSupervisorMessage(String message) {
     }
 
     /** Ponawia łączenie z nadzorcą co sekundę do upływu limitu; po sukcesie od razu wysyła heartbeat. */
@@ -156,7 +162,7 @@ public abstract class BaseNode {
                 supervisor = new Channel(new Socket(supervisorHost, supervisorPort), msName, supervisorPeer());
                 System.out.println("[" + msName + "] połączenie z nadzorcą odnowione");
                 // Od razu zgłaszamy się nadzorcy (bez czekania na kolejny interwał), z obciążeniem 0 - nie znamy jeszcze stanu
-                supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort, "load", 0.0));
+                supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort, "pid", ProcessHandle.current().pid(), "load", 0.0));
                 return true;
             } catch (IOException e) {
             } catch (InterruptedException e) {
@@ -175,7 +181,7 @@ public abstract class BaseNode {
                 // wysyłania nie zginie - trafi do następnego interwału
                 int requests = requestsInInterval.getAndSet(0);
                 int invalid = invalidInInterval.getAndSet(0);
-                supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort,
+                supervisor.send(Utils.Json.object("type", "Heartbeat", "name", msName, "port", myPort, "pid", ProcessHandle.current().pid(),
                         "requests", requests, "invalid", invalid, "load", loadFor(requests)));
             } catch (IOException e) {
                 System.out.println("Nie można wysłać heartbeatu: " + e.getMessage());

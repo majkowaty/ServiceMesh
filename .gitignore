@@ -37,3 +37,4 @@ jmeter/
 *.iml
 *.log
 *.csv
+out_test/

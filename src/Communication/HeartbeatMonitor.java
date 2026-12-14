@@ -138,7 +138,7 @@ public class HeartbeatMonitor {
         info.setLastHeartbeat(System.currentTimeMillis()); // odnów znacznik czasu - węzeł żyje
         info.setLoad(load);                               // zapisz obciążenie
         info.setRequests(requests);                       // zapisz liczbę żądań
-        info.setReady(true);                              // pierwszy heartbeat = węzeł wystartował i jest gotowy
+        info.setReady(true);                              // pierwszy heartbeat = instancja wystartowała i odpowiada
         // Zwykłe heartbeaty nie są wypisywane (na konsoli zostają tylko anomalie); pokazujemy jedynie start węzła
         if (!wasReady) {
             System.out.println(colorMessage("[Heartbeat] " + name + " zgłosił gotowość", 242));
